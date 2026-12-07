@@ -35,7 +35,7 @@ VERSION="$(echo "$TAG" | sed -E 's/^v//; s/-(alpha|beta|rc|pre)\.([0-9]+)$/_\1\2
 
 sed -i -E "s|^PKG_VERSION:=.*|PKG_VERSION:=${VERSION}|" "$MAKEFILE"
 sed -i -E "s|^HONK_RELEASE:=.*|HONK_RELEASE:=${TAG}|" "$MAKEFILE"
-sed -i -E "s|^PKG_HASH:=.*|PKG_HASH:=${HASH}|" "$MAKEFILE"
+sed -i -E "s|^HONK_SHA256\\?=.*|HONK_SHA256?=${HASH}|" "$MAKEFILE"
 
 echo "honk ${TAG} -> PKG_VERSION=${VERSION}"
 echo "sha256=${HASH}"

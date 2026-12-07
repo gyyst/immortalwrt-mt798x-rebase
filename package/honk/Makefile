@@ -16,7 +16,11 @@ HONK_ASSET:=honk-core-$(HONK_RELEASE)-aarch64-unknown-linux-musl-stock-native-ap
 
 PKG_SOURCE:=$(HONK_ASSET)
 PKG_SOURCE_URL:=https://github.com/daeuniverse/honk/releases/download/$(HONK_RELEASE)/
-PKG_HASH:=be9152ee2034be834200af2abb1bbc9616210d94b948eafa8680f77d87be88a7
+# Hash of the upstream release asset. CI builds honk from source instead (see
+# .github/workflows/build-firmware.yml) and passes the hash of its own tarball
+# in HONK_SHA256; this default only applies to builds that download upstream.
+HONK_SHA256?=be9152ee2034be834200af2abb1bbc9616210d94b948eafa8680f77d87be88a7
+PKG_HASH:=$(HONK_SHA256)
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
 PKG_LICENSE:=GPL-3.0-only
@@ -43,8 +47,10 @@ define Package/honk/description
  eBPF datapath and configuration surface, and by sing-box for its outbound
  groups, multi-protocol dialers, and Clash-compatible API.
 
- This package ships the upstream aarch64 static musl binary (native-api
- variant) and installs the init script and default dae-style configuration.
+ The honk-core binary is a static aarch64 musl build of the native-api
+ variant: CI compiles it from the pinned upstream source tag, and builds that
+ do not have that artifact fall back to the upstream release tarball. The
+ package installs the init script and the default dae-style configuration.
 endef
 
 define Package/honk/conffiles

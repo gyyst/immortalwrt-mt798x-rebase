@@ -115,9 +115,259 @@ jobs:
           echo "Build matrix: ${matrix_json}"
           echo "dl cache saver: ${savers[0]}"
 
+  # honk needs a pinned Rust nightly, bpf-linker and zig as its cross C
+  # toolchain, so it cannot be built inside the OpenWrt tree. Compile it here
+  # from the source tag pinned in package/honk/Makefile and hand the tarball
+  # to the firmware jobs through dl/. The recipe mirrors the build job of
+  # daeuniverse/honk's release workflow (aarch64-unknown-linux-musl, stock
+  # allocator, native-api only); follow it when upstream changes its recipe.
+  honk:
+    name: Build honk from source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      asset: ${{ steps.pin.outputs.asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Read the pinned release and asset name
+        id: pin
+        run: |
+          set -euo pipefail
+          tag="$(sed -n 's/^HONK_RELEASE:=//p' package/honk/Makefile)"
+          # Reuse the Makefile's own asset spelling so dl/ and PKG_SOURCE agree.
+          suffix="$(sed -n 's/^HONK_ASSET:=honk-core-$(HONK_RELEASE)\(.*\)$/\1/p' package/honk/Makefile)"
+          if [ -z "${tag}" ] || [ -z "${suffix}" ]; then
+            echo "::error::package/honk/Makefile must pin HONK_RELEASE and derive HONK_ASSET from it"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "asset=honk-core-${tag}${suffix}" >> "${GITHUB_OUTPUT}"
+          echo "Building ${tag} from source"
+
+      - name: Fetch honk source
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "${TAG}" \
+            https://github.com/daeuniverse/honk.git honk-src
+          echo "commit: $(git -C honk-src rev-parse HEAD)"
+
+      - name: Read upstream toolchain pins
+        id: toolchain
+        run: |
+          set -euo pipefail
+          stable="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' honk-src/rust-toolchain.toml)"
+          ebpf="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' honk-src/crates/honk-ebpf/rust-toolchain.toml)"
+          # shellcheck disable=SC1091
+          . honk-src/.github/ci/pins.env
+          if [ -z "${stable}" ] || [ -z "${ebpf}" ] \
+            || [ -z "${BPF_LINKER_VERSION:-}" ] || [ -z "${BPF_LINKER_SHA256:-}" ]; then
+            echo "::error::could not read the Rust/bpf-linker pins from the honk checkout"
+            exit 1
+          fi
+          {
+            echo "stable=${stable}"
+            echo "ebpf=${ebpf}"
+            echo "bpf_linker_version=${BPF_LINKER_VERSION}"
+            echo "bpf_linker_sha256=${BPF_LINKER_SHA256}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "rust ${stable}, ebpf ${ebpf}, bpf-linker ${BPF_LINKER_VERSION}"
+
+      - name: Resolve the build cache key
+        id: key
+        run: |
+          set -euo pipefail
+          # Anything that changes the produced binary must change the key:
+          # serving a cached tarball for different sources silently defeats
+          # the point of building from source.
+          patch_dir="package/honk/source-patches"
+          if [ -d "${patch_dir}" ]; then
+            patches="$(find "${patch_dir}" -type f -name '*.patch' -print0 | sort -z | xargs -0 -r cat | sha256sum | cut -d' ' -f1)"
+          else
+            patches="none"
+          fi
+          key="$(printf '%s\n' "${{ steps.pin.outputs.asset }}" \
+            "$(git -C honk-src rev-parse HEAD)" "${patches}" "recipe-1" | sha256sum | cut -d' ' -f1)"
+          echo "key=${key}" >> "${GITHUB_OUTPUT}"
+          echo "cache key ${key} (patches: ${patches})"
+
+      # Only the finished tarball is cached. A cached cargo target directory
+      # would be several GB and evict the firmware build caches (dl, ccache,
+      # toolchain); a rebuild after a patch is rare enough to pay for itself.
+      - name: Restore the source-built tarball
+        id: cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: honk-dist
+          key: honk-source-${{ steps.key.outputs.key }}
+
+      - name: Install Rust (stable, with the musl target)
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.stable }}
+          target: aarch64-unknown-linux-musl
+
+      - name: Install Rust (nightly, for the eBPF object)
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.ebpf }}
+          components: rust-src, llvm-tools
+
+      - name: Install build dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo -E apt-get -qq -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo -E apt-get -qq install -y --no-install-recommends \
+            build-essential clang llvm libbpf-dev pkg-config cmake libclang-dev \
+            zstd qemu-user-static
+
+      - name: Install zig
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          # Pinned by daeuniverse/honk's release workflow; bump together with
+          # a honk update if the cross build starts failing.
+          version: '0.14.1'
+
+      - name: Install pinned bpf-linker
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.toolchain.outputs.bpf_linker_version }}
+          SHA256: ${{ steps.toolchain.outputs.bpf_linker_sha256 }}
+        run: |
+          set -euo pipefail
+          tarball="${RUNNER_TEMP}/bpf-linker.tar.zst"
+          curl -fsSL --retry 3 -o "${tarball}" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${SHA256}  ${tarball}" | sha256sum -c -
+          zstd -dc "${tarball}" | tar -xf - -C "${CARGO_HOME}/bin"
+          bpf-linker --version
+
+      - name: Apply local source patches
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for patch in package/honk/source-patches/*.patch; do
+            echo "applying ${patch}"
+            git -C honk-src apply --verbose "${GITHUB_WORKSPACE}/${patch}"
+          done
+
+      # The eBPF object is target-independent: build it once on the host, then
+      # the cross build picks it up from crates/honk-ebpf/target (honk-core's
+      # build.rs locates it there).
+      - name: Build the eBPF object
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # crates/honk-ebpf/rust-toolchain.toml selects the nightly toolchain.
+          cd honk-src/crates/honk-ebpf
+          cargo build --release -Zbuild-std=core --target bpfel-unknown-none
+          # aya refuses objects without BTF; fail here instead of on a gateway.
+          readelf -S target/bpfel-unknown-none/release/honk-ebpf | grep -q '\.BTF'
+
+      - name: Cross-build honk-core
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd honk-src
+          target=aarch64-unknown-linux-musl
+          # ci/zigcc and ci/zigcxx strip the clang-style target flags CMake
+          # injects into boring-sys' ASM rules; zig rejects the Rust spelling.
+          export ZIGCC_TARGET=aarch64-linux-musl
+          lower="$(printf '%s' "${target}" | tr '-' '_')"
+          upper="$(printf '%s' "${target}" | tr 'a-z-' 'A-Z_')"
+          export "CC_${lower}=${PWD}/ci/zigcc"
+          export "CXX_${lower}=${PWD}/ci/zigcxx"
+          export "CARGO_TARGET_${upper}_LINKER=${PWD}/ci/zigcc"
+          # Let zig supply the musl CRT: Rust's rcrt1.o and zig's crt1.o both
+          # define _start.
+          export "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-self-contained=no"
+          # boring-sys runs bindgen at build time; point it at the zig headers.
+          BINDGEN_EXTRA_CLANG_ARGS="$(ci/zig-bindgen-env "${ZIGCC_TARGET}")"
+          export BINDGEN_EXTRA_CLANG_ARGS
+          # The shipped "-stock-native-api" feature set: no clash-api, no
+          # jemalloc, no embedded UI (LuCI serves doona from /etc/honk/doona).
+          cargo build --release -p honk-core --no-default-features \
+            --features ebpf,rprx,native-api --target "${target}"
+
+      - name: Package the tarball
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ASSET: ${{ steps.pin.outputs.asset }}
+        run: |
+          set -euo pipefail
+          top="${ASSET%.tar.gz}"
+          mkdir -p "honk-dist/${top}"
+          install -m 0755 honk-src/target/aarch64-unknown-linux-musl/release/honk-core \
+            "honk-dist/${top}/"
+          install -m 0644 honk-src/LICENSE honk-src/README.md "honk-dist/${top}/"
+          # The runner is x86_64, so qemu is the only cheap proof that the
+          # cross-built static binary actually starts.
+          qemu="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
+          [ -n "${qemu}" ] || { echo "::error::no aarch64 user-mode qemu available"; exit 1; }
+          "${qemu}" "honk-dist/${top}/honk-core" --version
+          tar -czf "honk-dist/${ASSET}" -C honk-dist "${top}"
+          rm -rf "honk-dist/${top}"
+
+      - name: Verify the tarball and record its hash
+        id: hash
+        env:
+          ASSET: ${{ steps.pin.outputs.asset }}
+        run: |
+          set -euo pipefail
+          top="${ASSET%.tar.gz}"
+          tarball="honk-dist/${ASSET}"
+          test -f "${tarball}"
+          # package/honk/Makefile unpacks with --strip-components=1 and installs
+          # honk-core and LICENSE from the top level: the archive must match.
+          tar -tzf "${tarball}" > "${RUNNER_TEMP}/honk.list"
+          grep -qx "${top}/honk-core" "${RUNNER_TEMP}/honk.list"
+          grep -qx "${top}/LICENSE" "${RUNNER_TEMP}/honk.list"
+          mkdir -p "${RUNNER_TEMP}/honk-check"
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}/honk-check" "${top}/honk-core"
+          file -b "${RUNNER_TEMP}/honk-check/${top}/honk-core" > "${RUNNER_TEMP}/honk.file"
+          cat "${RUNNER_TEMP}/honk.file"
+          grep -q 'ELF 64-bit LSB.*ARM aarch64' "${RUNNER_TEMP}/honk.file"
+          grep -q 'static' "${RUNNER_TEMP}/honk.file"
+          sha256="$(sha256sum "${tarball}" | cut -d' ' -f1)"
+          echo "sha256=${sha256}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=${sha256}"
+
+      - name: Save the source-built tarball
+        if: steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: honk-dist
+          key: honk-source-${{ steps.key.outputs.key }}
+
+      - name: Upload honk tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: honk-source
+          path: honk-dist/${{ steps.pin.outputs.asset }}
+          # The archive is already gzip-compressed; skip another zip pass.
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.defconfig }}
-    needs: prepare
+    needs: [prepare, honk]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
@@ -126,6 +376,10 @@ jobs:
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       CCACHE_MAXSIZE: '1500M'
+      # honk comes from this run's source build, not the upstream release
+      # asset: HONK_SHA256 overrides PKG_HASH in package/honk/Makefile, and the
+      # tarball is dropped into dl/ below.
+      HONK_SHA256: ${{ needs.honk.outputs.sha256 }}
       # ccache defaults to an mtime-based compiler check; every CI run builds a
       # fresh cross toolchain, so that check would invalidate the whole cache.
       # Pin it to a fingerprint of the toolchain sources instead.
@@ -186,6 +440,27 @@ jobs:
           restore-keys: |
             dl-${{ hashFiles('feeds.conf.default') }}-
             dl-
+
+      # Must follow the dl restore: a stale honk tarball left in the cache
+      # would fail download.pl's hash check against this run's build.
+      - name: Fetch the honk source build
+        uses: actions/download-artifact@v4
+        with:
+          name: honk-source
+          path: dl
+
+      # Fail here rather than two hours later: this is also what proves the
+      # HONK_SHA256 override and the downloaded tarball belong together.
+      - name: Verify the honk tarball
+        env:
+          HONK_TARBALL: ${{ needs.honk.outputs.asset }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HONK_SHA256}" ] || [ -z "${HONK_TARBALL}" ]; then
+            echo "::error::the honk source build reported no tarball or hash"
+            exit 1
+          fi
+          echo "${HONK_SHA256}  dl/${HONK_TARBALL}" | sha256sum -c -
 
       - name: Restore ccache
         id: cache_ccache

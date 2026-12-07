@@ -44,7 +44,7 @@ jobs:
       toolchain_hash: ${{ steps.toolchain.outputs.hash }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
@@ -130,7 +130,7 @@ jobs:
       asset: ${{ steps.pin.outputs.asset }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
@@ -203,7 +203,7 @@ jobs:
       - name: Restore the source-built tarball
         id: cache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: honk-dist
           key: honk-source-${{ steps.key.outputs.key }}
@@ -350,13 +350,13 @@ jobs:
       - name: Save the source-built tarball
         if: steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: honk-dist
           key: honk-source-${{ steps.key.outputs.key }}
 
       - name: Upload honk tarball
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: honk-source
           path: honk-dist/${{ steps.pin.outputs.asset }}
@@ -389,7 +389,7 @@ jobs:
       CCACHE_SLOPPINESS: file_macro,time_macros,include_file_mtime,include_file_ctime
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
@@ -433,7 +433,7 @@ jobs:
       - name: Restore download cache
         id: cache_dl
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: dl
           key: dl-${{ hashFiles('feeds.conf.default') }}-${{ steps.dlweek.outputs.week }}
@@ -444,7 +444,7 @@ jobs:
       # Must follow the dl restore: a stale honk tarball left in the cache
       # would fail download.pl's hash check against this run's build.
       - name: Fetch the honk source build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: honk-source
           path: dl
@@ -465,7 +465,7 @@ jobs:
       - name: Restore ccache
         id: cache_ccache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .ccache
           key: ccache-${{ matrix.family }}-${{ matrix.defconfig }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -476,7 +476,7 @@ jobs:
       - name: Restore toolchain cache
         id: cache_toolchain
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             staging_dir/host
@@ -490,7 +490,7 @@ jobs:
       - name: Restore feeds cache
         id: cache_feeds
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: feeds
           key: feeds-${{ hashFiles('feeds.conf.default') }}-v1
@@ -506,7 +506,7 @@ jobs:
       - name: Save feeds cache
         if: matrix.defconfig == needs.prepare.outputs.cache_saver && steps.cache_feeds.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: feeds
           key: feeds-${{ hashFiles('feeds.conf.default') }}-v1
@@ -541,7 +541,7 @@ jobs:
       - name: Save download cache
         if: matrix.defconfig == needs.prepare.outputs.cache_saver && steps.cache_dl.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: dl
           key: dl-${{ hashFiles('feeds.conf.default') }}-${{ steps.dlweek.outputs.week }}
@@ -603,7 +603,7 @@ jobs:
           ls -l "firmware-${DEFCONFIG}.tar.gz"
 
       - name: Upload firmware artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: firmware-${{ matrix.defconfig }}
           path: firmware-${{ matrix.defconfig }}.tar.gz
@@ -614,7 +614,7 @@ jobs:
 
       - name: Upload build logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: logs-${{ matrix.defconfig }}
           path: |
@@ -629,7 +629,7 @@ jobs:
         # still spends a minute archiving several GB. Skip it on an exact hit.
         if: always() && matrix.defconfig == needs.prepare.outputs.cache_saver && steps.cache_toolchain.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             staging_dir/host
@@ -641,7 +641,7 @@ jobs:
       - name: Save ccache
         if: always() && contains(fromJSON(needs.prepare.outputs.cache_savers), matrix.defconfig)
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: .ccache
           key: ccache-${{ matrix.family }}-${{ matrix.defconfig }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -655,7 +655,7 @@ jobs:
       contents: write
     steps:
       - name: Download firmware artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: firmware-*
           path: artifacts
